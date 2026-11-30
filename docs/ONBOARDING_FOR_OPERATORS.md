@@ -47,6 +47,17 @@ herdr-core events --terminal mbx/<tN of outbox-foo>
 
 Subscribe by terminal address (tN), and re-resolve it by name after the mailbox terminals are recreated. A receiver that kept the old address is the reason one of our agents went silent for 18 hours. Add an alarm on your side for "no ack within N minutes".
 
+### Inbox grows but the lead does not wake
+
+The mailbox terminal, the local reader, and the lead session are separate. Check them in order before restarting any of them.
+
+1. On the mailbox host, confirm the message appears in the intended inbox log. On the lead host, use `herdr-core ls` to confirm the expected terminal name and address. If the reader queues the same line, transport to the reader is working.
+2. If the reader can collect messages but its lead-facing status or mailbox-list operation returns `Forbidden`, compare its configured lead attachment with the current lead using each attachment's read-only status command. A successful check through the current attachment and a rejection through the reader's attachment identify a problem downstream of the mailbox. A new mailbox terminal or wake notification does not renew that attachment.
+3. Before reconnecting, record the queued message identifiers and check the lead's receipts and the outbox for manual replies. Keep pending, delivered, manually handled, and uncertain messages distinct. Reconcile through the reader's supported operator controls. If a previous attempt is uncertain, leave it held until its receipt can be checked. Keep the existing queue and history.
+4. Use the lead runtime's supported reattach procedure to renew the reader's scoped attachment. Confirm the new read-only status call identifies the intended session. Submit one new harmless test line and verify its receipt and outbox acknowledgement, then verify that manually handled or uncertain messages were not replayed.
+
+Log the stage that failed, the number of queued messages, and the last verified receipt time. Keep credentials and message bodies out of the incident report.
+
 ### Reaching the mailbox host over two networks
 
 The lead agent's `herdr-core machine add --via "ssh ..."` is only as reliable as that SSH path. If the host is on two private networks (for example a private mesh and Tailscale), use `scripts/ssh-route.sh` as the `ProxyCommand`: it tries `ROUTE_PRIMARY` and falls back to `ROUTE_FALLBACK`, with `HostKeyAlias` so both addresses share one host key. Setup is in the script header. Set `ROUTE_LOG` to see which path each connection used.
