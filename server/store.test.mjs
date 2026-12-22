@@ -256,3 +256,50 @@ test("alert sink: always appended to alerts.jsonl; failing ALERT_COMMAND is logg
   assert.deepEqual(st.last_alerts.map((a) => a.agent), ["bob", "bob"]);
   assert.ok(!JSON.stringify(st).includes(m), "health exposes no message ids");
 });
+
+test("connect codes: 10 base32 chars, typo-tolerant input; failure cap voids live codes", () => {
+  const code = S.newConnectCode(db, "bob", T0, 86400);
+  assert.match(code, /^[0-9A-HJKMNP-TV-Z]{5}-[0-9A-HJKMNP-TV-Z]{5}$/);
+  assert.equal(S.normCode(code.toLowerCase().replace("-", " ")), code.replace("-", ""));
+  assert.equal(S.normCode("o1-iL"), "0111");
+  const live = () => db.prepare("SELECT COUNT(*) n FROM grants WHERE kind='connect'").get().n;
+  S.newConnectCode(db, "alice", T0, 86400);
+  for (let i = 1; i < 5; i++) assert.deepEqual(S.recordAuthFailure(db, T0 + i, 5), { failures: i, invalidated: 0 });
+  assert.equal(live(), 2);
+  assert.deepEqual(S.recordAuthFailure(db, T0 + 5, 5), { failures: 0, invalidated: 2 });
+  assert.equal(live(), 0);
+  S.recordAuthFailure(db, T0 + 10, 5);
+  assert.deepEqual(S.recordAuthFailure(db, T0 + 10 + 86401, 5), { failures: 1, invalidated: 0 }, "count restarts after 24h");
+});
+
+test("OAuth clients: unused ones older than 24h are removed, used or recent ones stay", () => {
+  const ins = db.prepare("INSERT INTO clients(id, data) VALUES(?,?)");
+  for (let i = 0; i < 501; i++) ins.run(`old${i}`, JSON.stringify({ created: T0 - 90000 }));
+  ins.run("recent", JSON.stringify({ created: T0 - 100 }));
+  ins.run("used", JSON.stringify({ created: T0 - 90000 }));
+  S.issueToken(db, "bob", T0, { kind: "access", client: "used", ttl: 3600 });
+  assert.equal(S.gcClients(db, T0), 501);
+  assert.deepEqual(db.prepare("SELECT id FROM clients ORDER BY id").all().map((r) => r.id), ["recent", "used"]);
+});
+
+test("outbox rows are claimed atomically: a second drainer never sends the same row; stale claims recover", async () => {
+  S.send(db, "alice", { to: "dots", text: "x" }, T0);
+  const calls = [];
+  let inner;
+  await S.drainOutbox(db, T0, async (row) => { calls.push(row.id); inner = await S.drainOutbox(db, T0, async (r) => calls.push(r.id)); });
+  assert.equal(calls.length, 1);
+  assert.deepEqual(inner, { sent: 0, deferred: 0, failed: 0 });
+  S.send(db, "alice", { to: "dots", text: "y" }, T0 + 100);
+  const id = outbox("dots", "pending")[0].id;
+  db.prepare("UPDATE outbox SET state='sending', claimed_at=? WHERE id=?").run(T0 + 100, id); // crashed mid-send
+  assert.equal((await S.drainOutbox(db, T0 + 100 + S.CLAIM_TTL - 1, async () => calls.push(id))).sent, 0);
+  assert.equal((await S.drainOutbox(db, T0 + 100 + S.CLAIM_TTL + 1, async () => calls.push(id))).sent, 1);
+});
+
+test("re-running the import never resets an existing agent's settings", () => {
+  S.addAgent(db, "lead", { wake_s: 900, doorbell: { kind: "slack", channel: "C9", token_env: "Z" }, doorbell_cap_h: 5 }, T0);
+  const mail = path.join(dir, "mail2"); fs.mkdirSync(mail);
+  S.importV1(db, { maildir: mail, state: null }, T0);
+  const a = S.getAgent(db, "lead");
+  assert.deepEqual([a.wake_s, a.doorbell_cap_h, JSON.parse(a.doorbell).channel], [900, 5, "C9"]);
+});

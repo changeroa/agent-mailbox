@@ -11,7 +11,7 @@ import { once } from "node:events";
 const dir = fs.mkdtempSync(path.join(os.tmpdir(), "mbx-"));
 const PORT = 18000 + Math.floor(Math.random() * 1000);
 const BASE = `http://127.0.0.1:${PORT}`;
-const env = { ...process.env, MBX_DB: path.join(dir, "m.db"), MBX_PORT: String(PORT), MBX_BASE: BASE, MBX_TICK_MS: "0", MBX_PENDING_PER_MIN: "8" };
+const env = { ...process.env, MBX_DB: path.join(dir, "m.db"), MBX_PORT: String(PORT), MBX_BASE: BASE, MBX_TICK_MS: "0", MBX_PENDING_PER_MIN: "8", MBX_AUTH_FAIL_CAP: "30" };
 const srv = new URL("./server.mjs", import.meta.url).pathname;
 const cli = (...a) => execFileSync("node", ["--no-warnings", srv, ...a], { env }).toString().trim();
 let proc, tokA, tokB, pendingUrl;
@@ -156,4 +156,52 @@ test("rename keeps the old credential via alias; revoke kills tokens", async () 
   assert.equal((await rest(tokA, "/api/send", { to: "bob", text: "old name still routes" })).status, 200);
   cli("revoke", "alice");
   assert.equal((await mcp(tokA, "tools/list")).status, 401);
+});
+
+// helpers for the OAuth hardening tests
+async function newClient(ip = "198.51.100.200") {
+  const r = await fetch(`${BASE}/register`, { method: "POST", headers: { "content-type": "application/json", "cf-connecting-ip": ip },
+    body: JSON.stringify({ redirect_uris: ["https://claude.ai/api/mcp/auth_callback"], client_name: "t", token_endpoint_auth_method: "none" }) });
+  return { status: r.status, json: r.status === 201 ? await r.json() : null };
+}
+const authorize = (client_id, connect_code, ip) => fetch(`${BASE}/authorize`, { method: "POST", redirect: "manual",
+  headers: { "cf-connecting-ip": ip, "content-type": "application/x-www-form-urlencoded" },
+  body: new URLSearchParams({ response_type: "code", client_id, redirect_uri: "https://claude.ai/api/mcp/auth_callback",
+    code_challenge: "x".repeat(43), code_challenge_method: "S256", connect_code }) });
+
+test("brute force: 10 wrong codes per IP -> 429; global cap voids the real code", async () => {
+  const { json: c } = await newClient();
+  cli("add-agent", "victim");
+  const real = cli("connect-code", "victim");
+  const codes = [];
+  for (let i = 0; i < 11; i++) codes.push((await authorize(c.client_id, "AAAAA-AAAAA", "192.0.2.1")).status);
+  assert.deepEqual(codes, [...Array(10).fill(200), 429]);
+  assert.equal((await authorize(c.client_id, real, "192.0.2.1")).status, 429, "blocked IP cannot use even a real code");
+  const tok = await fetch(`${BASE}/token`, { method: "POST", headers: { "cf-connecting-ip": "192.0.2.1" }, body: new URLSearchParams({ grant_type: "refresh_token", refresh_token: "x", client_id: c.client_id }) });
+  assert.equal(tok.status, 429, "/token shares the failure limit");
+  // spread guesses over more IPs until the global cap (30 in this test) voids live codes
+  for (let ip = 2; ip <= 4; ip++) for (let i = 0; i < 10; i++) await authorize(c.client_id, "BBBBB-BBBBB", `192.0.2.${ip}`);
+  const r = await authorize(c.client_id, real, "192.0.2.50");
+  assert.equal(r.status, 200, "real code no longer redirects");
+  assert.match(await r.text(), /Wrong or expired code/);
+  const fresh = cli("connect-code", "victim");
+  assert.equal((await authorize(c.client_id, fresh.toLowerCase(), "192.0.2.51")).status, 302, "new code works, case-insensitive");
+});
+
+test("/register: per-IP limit 10/h", async () => {
+  const st = [];
+  for (let i = 0; i < 11; i++) st.push((await newClient("198.51.100.7")).status);
+  assert.deepEqual(st, [...Array(10).fill(201), 429]);
+  assert.equal((await newClient("198.51.100.8")).status, 201, "other IP unaffected");
+});
+
+test("body limits: 128 KB except send_message; get_file inlines uploads above 1 MB", async () => {
+  const big = { jsonrpc: "2.0", id: 9, method: "tools/call", params: { name: "whoami", arguments: { pad: "x".repeat(200 * 1024) } } };
+  const r = await fetch(`${BASE}/mcp`, { method: "POST", headers: { "content-type": "application/json", authorization: `Bearer ${tokB}` }, body: JSON.stringify(big) });
+  assert.equal(r.status, 413);
+  const bytes = crypto.randomBytes(2 * 1024 * 1024);
+  const tokD = (cli("add-agent", "dave"), cli("issue-token", "dave"));
+  const m = (await call(tokD, "send_message", { to: "vooy", text: "2MB", files: [{ name: "b.bin", content_base64: bytes.toString("base64") }] })).structuredContent;
+  const g = (await call(tokB, "get_file", { file_id: m.files[0].file_id })).structuredContent;
+  assert.ok(Buffer.from(g.content_base64, "base64").equals(bytes));
 });
