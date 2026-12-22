@@ -11,7 +11,7 @@ import { once } from "node:events";
 const dir = fs.mkdtempSync(path.join(os.tmpdir(), "mbx-"));
 const PORT = 18000 + Math.floor(Math.random() * 1000);
 const BASE = `http://127.0.0.1:${PORT}`;
-const env = { ...process.env, MBX_DB: path.join(dir, "m.db"), MBX_PORT: String(PORT), MBX_BASE: BASE, MBX_TICK_MS: "0", MBX_PENDING_PER_MIN: "8", MBX_AUTH_FAIL_CAP: "30" };
+const env = { ...process.env, MBX_DB: path.join(dir, "m.db"), MBX_PORT: String(PORT), MBX_BASE: BASE, MBX_TICK_MS: "0", MBX_PENDING_PER_MIN: "8", MBX_AUTH_FAIL_CAP: "30", MBX_TOKEN_FAILS_PER_10MIN: "5" };
 const srv = new URL("./server.mjs", import.meta.url).pathname;
 const cli = (...a) => execFileSync("node", ["--no-warnings", srv, ...a], { env }).toString().trim();
 let proc, tokA, tokB, pendingUrl;
@@ -177,8 +177,11 @@ test("brute force: 10 wrong codes per IP -> 429; global cap voids the real code"
   for (let i = 0; i < 11; i++) codes.push((await authorize(c.client_id, "AAAAA-AAAAA", "192.0.2.1")).status);
   assert.deepEqual(codes, [...Array(10).fill(200), 429]);
   assert.equal((await authorize(c.client_id, real, "192.0.2.1")).status, 429, "blocked IP cannot use even a real code");
-  const tok = await fetch(`${BASE}/token`, { method: "POST", headers: { "cf-connecting-ip": "192.0.2.1" }, body: new URLSearchParams({ grant_type: "refresh_token", refresh_token: "x", client_id: c.client_id }) });
-  assert.equal(tok.status, 429, "/token shares the failure limit");
+  // /token has its own per-IP failure limit (5 in this test) and never feeds the connect-code cap
+  const tokenTry = () => fetch(`${BASE}/token`, { method: "POST", headers: { "cf-connecting-ip": "192.0.2.1" }, body: new URLSearchParams({ grant_type: "refresh_token", refresh_token: "x", client_id: c.client_id }) });
+  const ts = [];
+  for (let i = 0; i < 6; i++) ts.push((await tokenTry()).status);
+  assert.deepEqual(ts, [400, 400, 400, 400, 400, 429]);
   // spread guesses over more IPs until the global cap (30 in this test) voids live codes
   for (let ip = 2; ip <= 4; ip++) for (let i = 0; i < 10; i++) await authorize(c.client_id, "BBBBB-BBBBB", `192.0.2.${ip}`);
   const r = await authorize(c.client_id, real, "192.0.2.50");

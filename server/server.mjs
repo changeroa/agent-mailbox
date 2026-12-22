@@ -194,7 +194,10 @@ class Limiter {
 }
 const numEnv = (k, d) => Number(process.env[k] || d);
 const pendingLimit = new Limiter(numEnv("MBX_PENDING_PER_MIN", 30), 60_000);
-const authFailLimit = new Limiter(numEnv("MBX_AUTH_FAILS_PER_10MIN", 10), 600_000); // counts failures only
+const authFailLimit = new Limiter(numEnv("MBX_AUTH_FAILS_PER_10MIN", 10), 600_000); // wrong connect codes only
+// /token failures (stale refresh tokens from shared host IPs are normal) get their own, looser per-IP limit and never
+// feed the connect-code cap: /token secrets are high-entropy, guessing them gains nothing.
+const tokenFailLimit = new Limiter(numEnv("MBX_TOKEN_FAILS_PER_10MIN", 60), 600_000);
 const registerLimit = new Limiter(numEnv("MBX_REGISTER_PER_HOUR", 10), 3_600_000);
 const AUTH_FAIL_CAP = numEnv("MBX_AUTH_FAIL_CAP", 50);
 const tooMany = (res, s) => send(res, 429, { error: "rate limited" }, { "retry-after": String(s) });
@@ -306,15 +309,15 @@ async function handle(req, res) {
 
   if (p === "/token" && req.method === "POST") {
     const ip = clientIp(req);
-    if (authFailLimit.blocked(ip)) return tooMany(res, 600);
+    if (tokenFailLimit.blocked(ip)) return tooMany(res, 600);
     const [code, out] = await tokenEndpoint(req);
-    if (code >= 400) authFailed(ip);
+    if (code >= 400) tokenFailLimit.add(ip);
     return send(res, code, out);
   }
   return route2(req, res, u, p);
 }
 
-// /token: returns [status, body]; the caller counts every 4xx as an auth failure.
+// /token: returns [status, body]; the caller counts every 4xx against tokenFailLimit.
 async function tokenEndpoint(req) {
   const raw = await body(req);
   let f; try { f = (req.headers["content-type"] || "").includes("json") ? JSON.parse(raw || "{}") : parseForm(raw); } catch { return [400, { error: "invalid_request" }]; }
@@ -402,7 +405,7 @@ if (TICK_MS > 0) {
   let busy = false;
   setInterval(() => {
     if (busy) return; busy = true;
-    for (const l of [pendingLimit, authFailLimit, registerLimit]) l.sweep();
+    for (const l of [pendingLimit, authFailLimit, tokenFailLimit, registerLimit]) l.sweep();
     tick().then((r) => { if (r.redelivered || r.alerted || r.sent || r.failed) log("tick", JSON.stringify(r)); })
       .catch((e) => log("tick failed", e.message)).finally(() => { busy = false; });
   }, TICK_MS).unref?.();
