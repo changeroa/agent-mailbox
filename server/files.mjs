@@ -9,7 +9,7 @@ export const MAX_UPLOADS = 5;
 export const MAX_DRIVE_REFS = 10;
 export const RETENTION_S = 30 * 24 * 3600;
 export const SIGNED_URL_TTL = 15 * 60;
-export const INLINE_MAX = 1024 * 1024; // get_file returns base64 only up to this size
+export const INLINE_MAX = MAX_FILE_BYTES; // get_file inlines every upload: MCP-only agents may not be able to fetch URLs
 export const quota = () => ({
   agent: Number(process.env.MBX_FILE_QUOTA_AGENT || 1024 ** 3),
   total: Number(process.env.MBX_FILE_QUOTA_TOTAL || 10 * 1024 ** 3),

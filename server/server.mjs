@@ -19,7 +19,8 @@ const now = () => Math.floor(Date.now() / 1000);
 const { sha, rand } = S;
 
 const db = S.open(DB, { filesDir: process.env.MBX_FILES });
-const SEND_BODY_MAX = 80 * 1024 * 1024; // 5 x 10 MB base64 plus envelope
+const BODY_MAX = 128 * 1024;
+const SEND_BODY_MAX = 80 * 1024 * 1024; // send_message only: 5 x 10 MB base64 plus envelope
 
 // ---------- admin CLI ----------
 const USAGE = `usage: server.mjs <command>
@@ -27,7 +28,7 @@ const USAGE = `usage: server.mjs <command>
   add-agent NAME [--wake SECONDS] [--doorbell JSON] [--cap PER_HOUR]
   alias ALIAS AGENT | unalias ALIAS | rename OLD NEW
   issue-token NAME | rotate-token NAME | revoke NAME      (raw token printed once)
-  connect-code NAME                                       (8-digit OAuth consent code, 24h)
+  connect-code NAME                                       (one-time OAuth consent code XXXXX-XXXXX, 24h)
   pending-public NAME on|off                              (opt in to the public GET /api/pending/NAME count)
   import-v1 MAILDIR STATE_JSON | backup FILE | tick | stats | list`;
 const argv = process.argv.slice(2);
@@ -47,12 +48,7 @@ if (cmd && cmd !== "serve") {
       case "issue-token": console.log(S.issueToken(db, a1, t)); break;
       case "rotate-token": console.log(S.rotateToken(db, a1, t)); break;
       case "revoke": console.log(`revoked ${S.revokeTokens(db, a1)} tokens of ${a1}`); break;
-      case "connect-code": {
-        if (!S.getAgent(db, a1)) throw new S.MailError("unknown agent");
-        const raw = crypto.randomInt(0, 1e8).toString().padStart(8, "0");
-        db.prepare("INSERT OR REPLACE INTO grants(hash, kind, data, exp) VALUES(?,?,?,?)").run(sha(raw), "connect", JSON.stringify({ agent: a1 }), t + CONNECT_TTL);
-        console.log(raw); break;
-      }
+      case "connect-code": console.log(S.newConnectCode(db, a1, t, CONNECT_TTL)); break;
       case "pending-public":
         if (a2 !== "on" && a2 !== "off") throw new S.MailError("pending-public NAME on|off");
         S.setPendingPublic(db, a1, a2 === "on"); console.log(`pending count for ${a1}: ${a2} (${BASE}/api/pending/${a1})`); break;
@@ -81,7 +77,8 @@ async function tick() {
   db.prepare("DELETE FROM grants WHERE exp < ?").run(t);
   db.prepare("DELETE FROM tokens WHERE exp IS NOT NULL AND exp < ?").run(t);
   const g = F.gc(db, db.filesDir, t);
-  return { ...r, ...o, ...g };
+  const clients_removed = S.gcClients(db, t);
+  return { ...r, ...o, ...g, clients_removed };
 }
 
 // ---------- tools ----------
@@ -99,7 +96,7 @@ const TOOLS = [
   { name: "send_message", description: "Send a message to one agent (by name) or to everyone ('all'). Set client_msg_id to a unique value per message so retries never duplicate it.",
     inputSchema: { type: "object", properties: { to: { type: "string" }, text: { type: "string", maxLength: S.MAX_TEXT }, reply_to: { type: "string" },
       client_msg_id: { type: "string", maxLength: 200 }, files: FILES_SCHEMA }, required: ["to", "text"] } },
-  { name: "get_file", description: "Fetch an uploaded attachment (file_id from a message's files). Returns content_base64 for files up to 1 MB, and always a download URL valid 15 minutes.",
+  { name: "get_file", description: "Fetch an uploaded attachment (file_id from a message's files). Returns content_base64 (every upload, up to 10 MB) and always a download URL valid 15 minutes.",
     inputSchema: { type: "object", properties: { file_id: { type: "string" } }, required: ["file_id"] } },
 ];
 function getFile(agent, fileId, t, inline = true) {
@@ -160,7 +157,7 @@ async function rpc(agent, msg) {
 }
 
 // ---------- HTTP helpers ----------
-function body(req, max = 131072, raw = false) {
+function body(req, max = BODY_MAX, raw = false) {
   return new Promise((res, rej) => {
     let n = 0; const chunks = [];
     req.on("data", (c) => { n += c.length; if (n > max) { rej(new S.MailError("body too large")); req.destroy(); } else chunks.push(c); });
@@ -185,13 +182,26 @@ const clientIp = (req) => {
   const local = /^(127\.|::1|::ffff:127\.)/.test(req.socket.remoteAddress || "");
   return (local && req.headers["cf-connecting-ip"]) || req.socket.remoteAddress || "?";
 };
-// Fixed one-minute window per IP for the public pending endpoint.
-const PENDING_PER_MIN = Number(process.env.MBX_PENDING_PER_MIN || 30);
-const hits = new Map();
-function pendingLimiter(ip, ms = Date.now()) {
-  const w = Math.floor(ms / 60000), h = hits.get(ip);
-  if (!h || h.w !== w) { if (hits.size > 10000) hits.clear(); hits.set(ip, { w, n: 1 }); return true; }
-  return ++h.n <= PENDING_PER_MIN;
+// Sliding-window counter per key. Only keys whose window has fully passed are evicted, so spraying
+// many IPs cannot reset anyone's count.
+class Limiter {
+  constructor(max, windowMs) { this.max = max; this.windowMs = windowMs; this.m = new Map(); }
+  #live(key, ms) { const a = (this.m.get(key) || []).filter((x) => x > ms - this.windowMs); a.length ? this.m.set(key, a) : this.m.delete(key); return a; }
+  blocked(key, ms = Date.now()) { return this.#live(key, ms).length >= this.max; }
+  add(key, ms = Date.now()) { const a = this.#live(key, ms); a.push(ms); this.m.set(key, a); if (this.m.size > 50000) this.sweep(ms); }
+  hit(key, ms = Date.now()) { if (this.blocked(key, ms)) return false; this.add(key, ms); return true; } // counts every call
+  sweep(ms = Date.now()) { for (const [k, a] of this.m) if (!a.length || a.at(-1) <= ms - this.windowMs) this.m.delete(k); }
+}
+const numEnv = (k, d) => Number(process.env[k] || d);
+const pendingLimit = new Limiter(numEnv("MBX_PENDING_PER_MIN", 30), 60_000);
+const authFailLimit = new Limiter(numEnv("MBX_AUTH_FAILS_PER_10MIN", 10), 600_000); // counts failures only
+const registerLimit = new Limiter(numEnv("MBX_REGISTER_PER_HOUR", 10), 3_600_000);
+const AUTH_FAIL_CAP = numEnv("MBX_AUTH_FAIL_CAP", 50);
+const tooMany = (res, s) => send(res, 429, { error: "rate limited" }, { "retry-after": String(s) });
+function authFailed(ip) {
+  authFailLimit.add(ip);
+  const r = S.recordAuthFailure(db, now(), AUTH_FAIL_CAP);
+  if (r.invalidated) log(`auth failure cap ${AUTH_FAIL_CAP} reached: invalidated ${r.invalidated} live connect codes; issue new ones`);
 }
 function agentOf(req) {
   const m = /^Bearer\s+(\S+)$/i.exec(req.headers.authorization || "");
@@ -201,7 +211,7 @@ function agentOf(req) {
 // ---------- OAuth 2.1 (DCR + PKCE + owner-issued connect code) ----------
 const getClient = (id) => { const r = db.prepare("SELECT data FROM clients WHERE id=?").get(String(id ?? "")); return r ? JSON.parse(r.data) : null; };
 function takeGrant(kind, raw) {
-  const k = sha(String(raw ?? "").trim());
+  const k = sha(kind === "connect" ? S.normCode(raw) : String(raw ?? "").trim());
   const g = db.prepare("SELECT * FROM grants WHERE hash=? AND kind=? AND exp>=?").get(k, kind, now());
   db.prepare("DELETE FROM grants WHERE hash=?").run(k); // one-time, even when the next check fails
   return g ? JSON.parse(g.data) : null;
@@ -218,9 +228,9 @@ function authorizePage(q, err) {
   return `<!doctype html><meta name="viewport" content="width=device-width"><title>Mailbox connect</title>
 <body style="font-family:system-ui;max-width:420px;margin:40px auto;padding:0 16px">
 <h2>Connect an agent mailbox</h2><p><b>${esc(name)}</b> wants to read and write one agent mailbox.</p>
-<p>Enter the 8-digit connect code the owner gave you. The code decides which mailbox this app gets.</p>
+<p>Enter the connect code (XXXXX-XXXXX) the owner gave you. The code decides which mailbox this app gets.</p>
 ${err ? `<p style="color:#b00">${esc(err)}</p>` : ""}
-<form method="post" action="/authorize">${hidden}<input name="connect_code" inputmode="numeric" autocomplete="one-time-code" style="font-size:24px;width:100%" required>
+<form method="post" action="/authorize">${hidden}<input name="connect_code" autocapitalize="characters" autocomplete="one-time-code" spellcheck="false" style="font-size:24px;width:100%" required>
 <p><button style="font-size:18px">Approve</button></p></form></body>`;
 }
 function issuePair(agent, client) {
@@ -255,12 +265,13 @@ async function handle(req, res) {
   // Public pending count for credential-less wake hooks (opt-in per agent): {new, latest} only.
   const pm = /^\/api\/pending\/([a-z][a-z0-9_-]{0,31})$/.exec(p);
   if (pm && req.method === "GET") {
-    if (!pendingLimiter(clientIp(req))) return send(res, 429, { error: "rate limited" }, { "retry-after": "60" });
+    if (!pendingLimit.hit(clientIp(req))) return tooMany(res, 60);
     const r = S.publicPending(db, pm[1]);
     return r ? send(res, 200, r) : send(res, 404, { error: "not found" });
   }
 
   if (p === "/register" && req.method === "POST") {
+    if (!registerLimit.hit(clientIp(req))) return tooMany(res, 3600);
     let m; try { m = JSON.parse((await body(req)) || "{}"); } catch { return send(res, 400, { error: "invalid_client_metadata" }); }
     const uris = Array.isArray(m.redirect_uris) ? m.redirect_uris.filter((x) => typeof x === "string") : [];
     if (!uris.length || uris.some((x) => !/^(https:\/\/|http:\/\/(localhost|127\.0\.0\.1)(:\d+)?\/)/.test(x)))
@@ -282,8 +293,10 @@ async function handle(req, res) {
     if (!c || !c.redirect_uris.includes(q.redirect_uri)) return send(res, 400, "<p>Unknown client or redirect_uri.</p>");
     if (q.response_type !== "code" || q.code_challenge_method !== "S256" || !q.code_challenge) return send(res, 400, "<p>PKCE S256 code flow required.</p>");
     if (req.method !== "POST") return send(res, 200, authorizePage(q));
+    const ip = clientIp(req);
+    if (authFailLimit.blocked(ip)) return tooMany(res, 600);
     const cc = takeGrant("connect", q.connect_code);
-    if (!cc) return send(res, 200, authorizePage(q, "Wrong or expired code."));
+    if (!cc) { authFailed(ip); return send(res, 200, authorizePage(q, "Wrong or expired code.")); }
     const code = rand();
     db.prepare("INSERT INTO grants(hash, kind, data, exp) VALUES(?,?,?,?)").run(sha(code), "code",
       JSON.stringify({ agent: cc.agent, client: q.client_id, redirect_uri: q.redirect_uri, challenge: q.code_challenge }), now() + CODE_TTL);
@@ -292,37 +305,53 @@ async function handle(req, res) {
   }
 
   if (p === "/token" && req.method === "POST") {
-    const raw = await body(req);
-    let f; try { f = (req.headers["content-type"] || "").includes("json") ? JSON.parse(raw || "{}") : parseForm(raw); } catch { return send(res, 400, { error: "invalid_request" }); }
-    const cid = clientAuth(req, f);
-    if (!cid) return send(res, 401, { error: "invalid_client" });
-    if (f.grant_type === "authorization_code") {
-      const c = takeGrant("code", f.code);
-      if (!c || c.client !== cid || c.redirect_uri !== f.redirect_uri) return send(res, 400, { error: "invalid_grant" });
-      const ch = crypto.createHash("sha256").update(f.code_verifier || "").digest("base64url");
-      if (ch !== c.challenge) return send(res, 400, { error: "invalid_grant", error_description: "PKCE" });
-      const agent = S.resolve(db, c.agent);
-      if (!agent) return send(res, 400, { error: "invalid_grant" });
-      return send(res, 200, issuePair(agent, cid));
-    }
-    if (f.grant_type === "refresh_token") {
-      const t = S.tokenRow(db, f.refresh_token || "", now());
-      if (!t || t.kind !== "refresh" || t.client !== cid) return send(res, 400, { error: "invalid_grant" });
-      db.prepare("DELETE FROM tokens WHERE hash=?").run(t.hash); // rotate
-      const agent = S.resolve(db, t.agent);
-      if (!agent) return send(res, 400, { error: "invalid_grant" });
-      return send(res, 200, issuePair(agent, cid));
-    }
-    return send(res, 400, { error: "unsupported_grant_type" });
+    const ip = clientIp(req);
+    if (authFailLimit.blocked(ip)) return tooMany(res, 600);
+    const [code, out] = await tokenEndpoint(req);
+    if (code >= 400) authFailed(ip);
+    return send(res, code, out);
   }
+  return route2(req, res, u, p);
+}
 
+// /token: returns [status, body]; the caller counts every 4xx as an auth failure.
+async function tokenEndpoint(req) {
+  const raw = await body(req);
+  let f; try { f = (req.headers["content-type"] || "").includes("json") ? JSON.parse(raw || "{}") : parseForm(raw); } catch { return [400, { error: "invalid_request" }]; }
+  const cid = clientAuth(req, f);
+  if (!cid) return [401, { error: "invalid_client" }];
+  if (f.grant_type === "authorization_code") {
+    const c = takeGrant("code", f.code);
+    if (!c || c.client !== cid || c.redirect_uri !== f.redirect_uri) return [400, { error: "invalid_grant" }];
+    const ch = crypto.createHash("sha256").update(f.code_verifier || "").digest("base64url");
+    if (ch !== c.challenge) return [400, { error: "invalid_grant", error_description: "PKCE" }];
+    const agent = S.resolve(db, c.agent);
+    if (!agent) return [400, { error: "invalid_grant" }];
+    return [200, issuePair(agent, cid)];
+  }
+  if (f.grant_type === "refresh_token") {
+    const t = S.tokenRow(db, f.refresh_token || "", now());
+    if (!t || t.kind !== "refresh" || t.client !== cid) return [400, { error: "invalid_grant" }];
+    db.prepare("DELETE FROM tokens WHERE hash=?").run(t.hash); // rotate
+    const agent = S.resolve(db, t.agent);
+    if (!agent) return [400, { error: "invalid_grant" }];
+    return [200, issuePair(agent, cid)];
+  }
+  return [400, { error: "unsupported_grant_type" }];
+}
+
+async function route2(req, res, u, p) {
   if (p === "/mcp" || p === "/mcp/") {
     if (req.method === "GET") return send(res, 405, { error: "SSE stream not offered; use POST" }, { allow: "POST, DELETE" });
     if (req.method === "DELETE") return send(res, 200, {});
     if (req.method !== "POST") return send(res, 405, { error: "method" });
     const agent = agentOf(req);
     if (!agent) return unauth(res);
-    let msg; try { msg = JSON.parse(await body(req, SEND_BODY_MAX)); } catch { return send(res, 400, { jsonrpc: "2.0", id: null, error: { code: -32700, message: "parse error" } }); }
+    let raw, msg;
+    try { raw = await body(req, SEND_BODY_MAX); msg = JSON.parse(raw); } catch { return send(res, 400, { jsonrpc: "2.0", id: null, error: { code: -32700, message: "parse error" } }); }
+    // big bodies only for a single send_message call (attachments); everything else keeps the 128 KB limit
+    if (Buffer.byteLength(raw) > BODY_MAX && !(msg?.method === "tools/call" && msg?.params?.name === "send_message"))
+      return send(res, 413, { jsonrpc: "2.0", id: msg?.id ?? null, error: { code: -32600, message: "request too large" } });
     const sid = req.headers["mcp-session-id"] || rand(12);
     const out = Array.isArray(msg) ? (await Promise.all(msg.map((m) => rpc(agent, m)))).filter(Boolean) : await rpc(agent, msg);
     return out && (!Array.isArray(out) || out.length) ? send(res, 200, out, { "mcp-session-id": sid }) : send(res, 202, "", { "mcp-session-id": sid });
@@ -373,6 +402,7 @@ if (TICK_MS > 0) {
   let busy = false;
   setInterval(() => {
     if (busy) return; busy = true;
+    for (const l of [pendingLimit, authFailLimit, registerLimit]) l.sweep();
     tick().then((r) => { if (r.redelivered || r.alerted || r.sent || r.failed) log("tick", JSON.stringify(r)); })
       .catch((e) => log("tick failed", e.message)).finally(() => { busy = false; });
   }, TICK_MS).unref?.();
