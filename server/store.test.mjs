@@ -6,6 +6,7 @@ import os from "node:os";
 import path from "node:path";
 import crypto from "node:crypto";
 import * as S from "./store.mjs";
+import { DatabaseSync } from "node:sqlite";
 import * as F from "./files.mjs";
 import { makeDeliver } from "./doorbell.mjs";
 
@@ -302,4 +303,32 @@ test("re-running the import never resets an existing agent's settings", () => {
   S.importV1(db, { maildir: mail, state: null }, T0);
   const a = S.getAgent(db, "lead");
   assert.deepEqual([a.wake_s, a.doorbell_cap_h, JSON.parse(a.doorbell).channel], [900, 5, "C9"]);
+});
+
+test("migration: a database with the 2146cf6 outbox schema upgrades in place, rows kept, drain works", async () => {
+  const file = path.join(dir, "old.db");
+  const old = new DatabaseSync(file);
+  old.exec(`CREATE TABLE outbox(
+    id INTEGER PRIMARY KEY AUTOINCREMENT, kind TEXT NOT NULL CHECK(kind IN ('doorbell','alert')),
+    agent TEXT NOT NULL, text TEXT NOT NULL, state TEXT NOT NULL DEFAULT 'pending' CHECK(state IN ('pending','sent','failed')),
+    attempts INTEGER NOT NULL DEFAULT 0, next_try_at INTEGER NOT NULL, last_error TEXT, created_at INTEGER NOT NULL, sent_at INTEGER);
+    CREATE INDEX outbox_due ON outbox(state, next_try_at);
+    INSERT INTO outbox(kind, agent, text, next_try_at, created_at) VALUES('doorbell', 'dots', 'x', ${T0}, ${T0});
+    INSERT INTO outbox(kind, agent, text, state, next_try_at, created_at, sent_at) VALUES('alert', 'bob', 'old alert', 'sent', ${T0}, ${T0}, ${T0});`);
+  old.close();
+  const up = S.open(file);
+  assert.equal(up.prepare("PRAGMA user_version").get().user_version, S.SCHEMA_VERSION);
+  assert.deepEqual(up.prepare("SELECT id, kind, state FROM outbox ORDER BY id").all().map((r) => ({ ...r })),
+    [{ id: 1, kind: "doorbell", state: "pending" }, { id: 2, kind: "alert", state: "sent" }]);
+  S.addAgent(up, "dots", { doorbell: { kind: "slack", channel: "C", token_env: "Y" } }, T0);
+  const sent = [];
+  assert.deepEqual(await S.drainOutbox(up, T0, async (r) => sent.push(r.id)), { sent: 1, deferred: 0, failed: 0 });
+  assert.deepEqual(sent, [1]);
+  S.addAgent(up, "alice", {}, T0);
+  S.send(up, "alice", { to: "dots", text: "new" }, T0 + 1000);
+  assert.ok(up.prepare("SELECT id FROM outbox WHERE id > 2").get(), "new rows get fresh ids after the rebuild");
+  up.close();
+  const again = S.open(file); // idempotent re-open
+  assert.equal(again.prepare("SELECT COUNT(*) n FROM outbox").get().n, 3);
+  assert.ok(again.prepare("SELECT 1 FROM sqlite_master WHERE name='outbox_due'").get(), "index recreated");
 });

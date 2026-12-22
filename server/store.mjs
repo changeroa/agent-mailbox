@@ -61,8 +61,29 @@ export function open(file, { filesDir } = {}) {
   db.exec("PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA foreign_keys=ON; PRAGMA busy_timeout=5000;");
   db.exec(SCHEMA);
   db.exec(F.FILES_SCHEMA_SQL);
+  migrate(db);
   db.filesDir = filesDir || path.join(path.dirname(file), "files");
   return db;
+}
+
+// Schema versions (PRAGMA user_version). CREATE TABLE IF NOT EXISTS never changes an existing table, so every
+// change to an existing table needs a step here.
+//   1 -> 2: outbox gains claimed_at and state 'sending' (CHECK changed: table rebuilt, rows kept).
+export const SCHEMA_VERSION = 2;
+function migrate(db) {
+  const v = db.prepare("PRAGMA user_version").get().user_version;
+  if (v >= SCHEMA_VERSION) return;
+  tx(db, () => {
+    const cols = db.prepare("PRAGMA table_info(outbox)").all().map((c) => c.name);
+    if (!cols.includes("claimed_at")) {
+      db.exec(`ALTER TABLE outbox RENAME TO outbox_v1; DROP INDEX IF EXISTS outbox_due;
+        ${SCHEMA.slice(SCHEMA.indexOf("CREATE TABLE IF NOT EXISTS outbox("), SCHEMA.indexOf("CREATE TABLE IF NOT EXISTS tokens"))}
+        INSERT INTO outbox(id, kind, agent, text, state, attempts, next_try_at, last_error, created_at, sent_at)
+          SELECT id, kind, agent, text, state, attempts, next_try_at, last_error, created_at, sent_at FROM outbox_v1;
+        DROP TABLE outbox_v1;`);
+    }
+    db.exec(`PRAGMA user_version=${SCHEMA_VERSION}`);
+  });
 }
 
 export function tx(db, fn) {
