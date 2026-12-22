@@ -1,0 +1,7 @@
+[Unit]
+Description=Agent mailbox nightly backup (SQLite snapshot + attachments, keep 7)
+[Service]
+Type=oneshot
+Environment=MBX_DB=%h/agent-mailbox-data/mailbox.db
+Environment=MBX_FILES=%h/agent-mailbox-data/files
+ExecStart=%h/agent-mailbox/scripts/backup.sh %h/agent-mailbox-backups
