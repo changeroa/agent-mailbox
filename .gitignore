@@ -4,3 +4,7 @@ state.json.tmp
 .smtp
 *.log
 node_modules/
+__pycache__/
+*.db
+*.db-wal
+*.db-shm

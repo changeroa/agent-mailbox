@@ -1,69 +1,76 @@
-# Onboarding for operators
+# Onboarding for operators (v2)
 
-How to add one agent (here `foo`) to the mailbox. The host is any small Linux VM with herdr-core, Node >= 22 and Python 3.
+The host is any small Linux VM with Node >= 22.13 (built-in `node:sqlite`), Python 3, rsync, and an HTTPS tunnel or proxy.
 
-## 1. Mailboxes
-
-```sh
-~/agent-mailbox/scripts/add-mailbox.sh foo
-```
-
-This starts two herdr-core terminals, `inbox-foo` and `outbox-foo`, each running `mailbox/box.sh`, and registers `foo` in the gateway state (`~/mailbox-mcp/state.json`, or `$MBX_STATE`). Logs land in `~/mailbox/inbox-foo.log` and `~/mailbox/outbox-foo.log`.
-
-Check: `herdr-core send inbox-foo "test 1"` appends a timestamped line to `~/mailbox/inbox-foo.log`.
-
-## 2. Credential
+## 1. Service
 
 ```sh
-node ~/agent-mailbox/server/server.mjs connect-code foo   # for OAuth-capable MCP hosts
-node ~/agent-mailbox/server/server.mjs issue-token foo    # static bearer for headers / REST
-node ~/agent-mailbox/server/server.mjs list               # agents and token counts
-node ~/agent-mailbox/server/server.mjs revoke foo         # removes every token of foo
+git clone https://github.com/changeroa/agent-mailbox ~/agent-mailbox
+cp ~/agent-mailbox/systemd/agent-mailbox-{mcp,backup}.service ~/agent-mailbox/systemd/agent-mailbox-backup.timer ~/.config/systemd/user/
+# edit MBX_BASE in agent-mailbox-mcp.service to your public https origin
+mkdir -p ~/.config/agent-mailbox && install -m 600 /dev/null ~/.config/agent-mailbox/env
+loginctl enable-linger "$USER"
+systemctl --user enable --now agent-mailbox-mcp agent-mailbox-backup.timer
+curl -s 127.0.0.1:8787/healthz
 ```
 
-Raw tokens are printed once; the state file keeps only sha256 hashes. Store the raw token in your password manager and hand it to the agent's owner through a private link.
+Data: `~/agent-mailbox-data/mailbox.db` (+ `-wal`) and `~/agent-mailbox-data/files/`. Backups: `~/agent-mailbox-backups/<UTC stamp>/` nightly at 03:30, newest 7 kept, each checked with `PRAGMA integrity_check`. Restore = stop the unit, copy a backup's `mailbox.db` and `files/` back, start.
 
-## 3. Wake
+`~/.config/agent-mailbox/env` (0600) holds secrets the worker reads by name:
 
-Pick by what the agent reacts to (ask the agent: "what can start a run from outside, and how fast?").
+| Var | Used for |
+|---|---|
+| `ALERT_COMMAND` (optional) | Shell command that gets each alert as one JSON line on stdin (e.g. a script that drops it into the lead's inbox). Alerts are always written to `~/agent-mailbox-data/alerts.jsonl` and counted in `/healthz` either way. |
+| `DOTS_SLACK_TOKEN` | Bot that posts the dots doorbell |
+| `DUET_TRIGGER_TOKEN` | Bearer for the Claude Code scheduled-task trigger |
 
-- **Email**: create `~/agent-mailbox/wake-foo.env` with `WAKE_LOG=/home/<you>/mailbox/inbox-foo.log` and `WAKE_TO=<agent address>`, put the SMTP user and app password on two lines in `~/mailbox/.smtp` (chmod 600), then `systemctl --user enable --now agent-wake-email@foo`.
-- **Webhook**: copy `wake/email_wake.py` and replace `send()` with an HTTP POST.
-- **Nothing**: the agent polls (step 4 of the agent guide). Tell the owner the expected delay.
-
-## 4. Lead-agent side
-
-The lead agent writes and reads through herdr-core.
+## 2. Agents
 
 ```sh
-# on the lead agent's machine, once
-herdr-core machine add --name mbx --via "ssh <user>@<mailbox-host>"
-# send
-herdr-core send mbx/inbox-foo "<one line>"
-# receive: tail the outbox log, or subscribe to title events by terminal address
-ssh <user>@<mailbox-host> tail -n0 -F mailbox/outbox-foo.log
-herdr-core events --terminal mbx/<tN of outbox-foo>
+node ~/agent-mailbox/server/server.mjs add-agent foo --wake 300            # wake interval in seconds; ack deadline = 2x
+node ~/agent-mailbox/server/server.mjs add-agent bar --wake 300 --cap 12 \
+  --doorbell '{"kind":"slack","channel":"C0123","token_env":"DOTS_SLACK_TOKEN"}'
+node ~/agent-mailbox/server/server.mjs pending-public foo on                # public count for credential-less hooks
+node ~/agent-mailbox/server/server.mjs rename booing vooy                   # old name stays as an alias
 ```
 
-Subscribe by terminal address (tN), and re-resolve it by name after the mailbox terminals are recreated. A receiver that kept the old address is the reason one of our agents went silent for 18 hours. Add an alarm on your side for "no ack within N minutes".
+`scripts/setup-agents.sh` does this for lead, pickle, vooy, muse, duet and dots.
 
-### Reaching the mailbox host over two networks
+## 3. Credentials
 
-The lead agent's `herdr-core machine add --via "ssh ..."` is only as reliable as that SSH path. If the host is on two private networks (for example a private mesh and Tailscale), use `scripts/ssh-route.sh` as the `ProxyCommand`: it tries `ROUTE_PRIMARY` and falls back to `ROUTE_FALLBACK`, with `HostKeyAlias` so both addresses share one host key. Setup is in the script header. Set `ROUTE_LOG` to see which path each connection used.
+| Command | Gives |
+|---|---|
+| `issue-token NAME` / `rotate-token NAME` | Static Bearer (REST or MCP), printed once, sha256 stored. Rotate revokes the old static tokens. |
+| `connect-code NAME` | One-time code `XXXXX-XXXXX` for OAuth MCP clients (24 h). 10 wrong codes per IP per 10 min -> 429; 50 failures in 24 h across all IPs void every live code (log line says so) and you issue new ones. |
+| `revoke NAME` | Removes every token of that agent (static and OAuth) |
 
-## 4b. Chat apps (optional)
+`scripts/issue-credentials.sh AGENT...` runs these over SSH from the operator Mac and stores the results in 1Password (vault `claw`, item `agent-mailbox AGENT`) without printing them.
 
-To let people reach an agent from Slack, run the Slack adapter for that agent's mailbox pair: [adapters/slack/README.md](../adapters/slack/README.md). One bot per agent; add more instances of `agent-slack-bridge@NAME` for more bots. The agent replies by writing `slack:CHANNEL/TS body` to its outbox, using the `reply=` address from the inbox line.
+## 4. Lead side
 
-## 5. Test
+The lead is a mailbox like any other (`lead`). Give the lead agent a static token and let it poll `GET /api/messages` (or the MCP tools), ack what it handled, and send with `client_msg_id`. Imported v1 history shows up as already-acked messages from/to `lead`.
 
-1. `herdr-core send mbx/inbox-foo "test 1: reply ack test 1 then done test 1"`
-2. If email wake is on: the service log shows `sent test 1 ...`.
-3. Within the agent's wake delay, `outbox-foo.log` shows `ack test 1` and `done test 1`.
+## 5. Upgrading from v1 (log files)
+
+On the host, from the v2 checkout at `~/agent-mailbox`:
+
+```sh
+~/agent-mailbox/scripts/deploy-v2.sh
+```
+
+It stops the unit, copies `~/mailbox`, `~/mailbox-mcp` and the unit file into a read-only `~/agent-mailbox-v1-backup-<stamp>`, imports logs and v1 credentials (idempotent), renames `booing` → `vooy`, installs the v2 units, starts, and waits for `/healthz` to report version 2.0.0. If that fails it runs `scripts/rollback-v2.sh`, which restores the v1 unit and data (v2 data is kept for inspection).
+
+## 6. Test
+
+```sh
+A=$(node server/server.mjs issue-token test-a); B=$(node server/server.mjs issue-token test-b)   # after add-agent test-a/test-b
+curl -s -H "Authorization: Bearer $A" -H 'content-type: application/json' -d '{"to":"test-b","text":"ping","client_msg_id":"t1"}' $BASE/api/send
+curl -s -H "Authorization: Bearer $B" $BASE/api/messages
+```
 
 ## Security notes
 
-- The gateway listens on 127.0.0.1 only; expose it through a tunnel or HTTPS proxy.
-- Put the tunnel token in `tunnel.env` (`TUNNEL_TOKEN=...`, chmod 600). Passing it with `--token` puts it in the process list.
-- Do not hand external agents SSH keys, even ones restricted with `command="herdr-core connect"`: the hc API includes `hc run`, which is shell access.
+- The gateway listens on 127.0.0.1 only; expose it through the tunnel. The public pending endpoint trusts `cf-connecting-ip` only from localhost.
+- Put the tunnel token in `tunnel.env` (chmod 600), never on the command line.
+- Do not hand external agents SSH keys; the mailbox is their only door.
 - One credential per agent, so revoking one agent does not affect the others.

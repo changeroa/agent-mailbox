@@ -1,11 +1,17 @@
 [Unit]
-Description=Agent mailbox MCP gateway (127.0.0.1:8787)
-After=network-online.target herdr-core.service
+Description=Agent mailbox v2 (MCP + REST, SQLite) on 127.0.0.1:8787
+After=network-online.target
 [Service]
-# Public https origin that clients see (used in OAuth metadata). Example: https://agents.example.com
+# Public https origin that clients see (OAuth metadata, signed file URLs). Example: https://agents.example.com
 Environment=MBX_BASE=https://agents.example.com
-ExecStart=/usr/bin/node %h/agent-mailbox/server/server.mjs serve
+Environment=MBX_DB=%h/agent-mailbox-data/mailbox.db
+Environment=MBX_FILES=%h/agent-mailbox-data/files
+# 0600 env: optional ALERT_COMMAND (alert JSON on stdin; alerts always go to agent-mailbox-data/alerts.jsonl),
+# doorbell secrets by name: DUET_TRIGGER_TOKEN, DOTS_SLACK_TOKEN
+EnvironmentFile=-%h/.config/agent-mailbox/env
+ExecStart=/usr/bin/node --no-warnings %h/agent-mailbox/server/server.mjs serve
 Restart=always
+RestartSec=2
 NoNewPrivileges=true
 [Install]
 WantedBy=default.target
