@@ -45,8 +45,8 @@ CREATE INDEX IF NOT EXISTS deliveries_pending ON deliveries(agent, state, messag
 CREATE INDEX IF NOT EXISTS deliveries_due ON deliveries(state, next_attempt_at);
 CREATE TABLE IF NOT EXISTS outbox(
   id INTEGER PRIMARY KEY AUTOINCREMENT, kind TEXT NOT NULL CHECK(kind IN ('doorbell','alert')),
-  agent TEXT NOT NULL, text TEXT NOT NULL, state TEXT NOT NULL DEFAULT 'pending' CHECK(state IN ('pending','sent','failed')),
-  attempts INTEGER NOT NULL DEFAULT 0, next_try_at INTEGER NOT NULL, last_error TEXT, created_at INTEGER NOT NULL, sent_at INTEGER);
+  agent TEXT NOT NULL, text TEXT NOT NULL, state TEXT NOT NULL DEFAULT 'pending' CHECK(state IN ('pending','sending','sent','failed')),
+  attempts INTEGER NOT NULL DEFAULT 0, next_try_at INTEGER NOT NULL, last_error TEXT, created_at INTEGER NOT NULL, sent_at INTEGER, claimed_at INTEGER);
 CREATE INDEX IF NOT EXISTS outbox_due ON outbox(state, next_try_at);
 CREATE TABLE IF NOT EXISTS tokens(hash TEXT PRIMARY KEY, agent TEXT NOT NULL, kind TEXT NOT NULL, client TEXT, exp INTEGER, created_at INTEGER);
 CREATE TABLE IF NOT EXISTS clients(id TEXT PRIMARY KEY, data TEXT NOT NULL);
@@ -79,6 +79,10 @@ export function addAgent(db, name, { wake_s = 300, doorbell = null, doorbell_cap
   db.prepare(`INSERT INTO agents(name, wake_s, doorbell, doorbell_cap_h, created_at) VALUES(?,?,?,?,?)
     ON CONFLICT(name) DO UPDATE SET wake_s=excluded.wake_s, doorbell=excluded.doorbell, doorbell_cap_h=excluded.doorbell_cap_h`)
     .run(name, wake_s, doorbell ? JSON.stringify(doorbell) : null, doorbell_cap_h, t);
+}
+// Create with defaults only if missing; never touches an existing agent's settings.
+export function ensureAgent(db, name, t) {
+  if (!getAgent(db, name)) addAgent(db, name, {}, t);
 }
 export const getAgent = (db, name) => db.prepare("SELECT * FROM agents WHERE name=?").get(name);
 export const agentNames = (db) => db.prepare("SELECT name FROM agents ORDER BY name").all().map((r) => r.name);
@@ -129,6 +133,33 @@ export function agentForToken(db, raw, t) {
   if (!r || (r.kind !== "static" && r.kind !== "access")) return null;
   return resolve(db, r.agent);
 }
+// ---------- OAuth connect codes ----------
+// 10 Crockford base32 chars (50 bits), shown as XXXXX-XXXXX. Input is normalized (case, dashes, spaces, O->0, I/L->1).
+export const normCode = (s) => String(s ?? "").toUpperCase().replace(/[\s-]/g, "").replace(/O/g, "0").replace(/[IL]/g, "1");
+export function newConnectCode(db, agent, t, ttl) {
+  if (!getAgent(db, agent)) fail("unknown agent");
+  const raw = Array.from({ length: 10 }, () => B32[crypto.randomInt(32)]).join("");
+  db.prepare("INSERT OR REPLACE INTO grants(hash, kind, data, exp) VALUES(?,?,?,?)").run(sha(raw), "connect", JSON.stringify({ agent }), t + ttl);
+  return `${raw.slice(0, 5)}-${raw.slice(5)}`;
+}
+// Global brake on guessing: failures across all IPs within 24h; at `cap` every live connect code is invalidated
+// (the operator issues new ones) and the counter restarts.
+export function recordAuthFailure(db, t, cap) {
+  const row = db.prepare("SELECT v FROM meta WHERE k='auth_failures'").get();
+  let s = row ? JSON.parse(row.v) : { n: 0, since: t };
+  if (s.since < t - 86400) s = { n: 0, since: t };
+  s.n++;
+  let invalidated = 0;
+  if (s.n >= cap) { invalidated = db.prepare("DELETE FROM grants WHERE kind='connect'").run().changes; s = { n: 0, since: t }; }
+  db.prepare("INSERT OR REPLACE INTO meta(k, v) VALUES('auth_failures', ?)").run(JSON.stringify(s));
+  return { failures: s.n, invalidated };
+}
+// Registered OAuth clients that never got a token are dropped after 24h, so /register cannot be filled for good.
+export function gcClients(db, t) {
+  return db.prepare(`DELETE FROM clients WHERE COALESCE(json_extract(data, '$.created'), 0) < ?
+    AND NOT EXISTS (SELECT 1 FROM tokens WHERE tokens.client = clients.id)`).run(t - 86400).changes;
+}
+
 // Public pending count (opt-in per agent) for credential-less wake hooks: {new, latest} only.
 // latest = HMAC(server key, newest unacked id): changes when new mail arrives, reveals no id, time or sender.
 export function setPendingPublic(db, agent, on) {
@@ -313,14 +344,20 @@ export function doorbellAllowedAt(db, agent, t) {
 
 // Drain due outbox rows through `deliver(row, agentRow)` (async; throws on failure). Failures back off and
 // are logged; after 8 tries a row is marked failed. Delivery of messages never waits on this.
+// Rows are claimed (pending -> sending) atomically, so two drainers (service worker + CLI tick) never send the same
+// row. A claim older than CLAIM_TTL (crash mid-send) goes back to pending: that doorbell may then repeat once,
+// which is acceptable because doorbells carry no content.
+export const CLAIM_TTL = 300;
 export async function drainOutbox(db, t, deliver, log = () => {}) {
+  db.prepare("UPDATE outbox SET state='pending', claimed_at=NULL WHERE state='sending' AND claimed_at<?").run(t - CLAIM_TTL);
   const rows = db.prepare("SELECT * FROM outbox WHERE state='pending' AND next_try_at<=? ORDER BY id LIMIT 50").all(t);
   const out = { sent: 0, deferred: 0, failed: 0 };
   for (const r of rows) {
     if (r.kind === "doorbell") {
       const at = doorbellAllowedAt(db, r.agent, t);
-      if (at > t) { db.prepare("UPDATE outbox SET next_try_at=? WHERE id=?").run(at, r.id); out.deferred++; continue; }
+      if (at > t) { db.prepare("UPDATE outbox SET next_try_at=? WHERE id=? AND state='pending'").run(at, r.id); out.deferred++; continue; }
     }
+    if (!db.prepare("UPDATE outbox SET state='sending', claimed_at=? WHERE id=? AND state='pending'").run(t, r.id).changes) continue;
     try {
       await deliver(r, getAgent(db, r.agent));
       db.prepare("UPDATE outbox SET state='sent', sent_at=?, attempts=attempts+1, last_error=NULL WHERE id=?").run(t, r.id);
@@ -346,6 +383,7 @@ export function stats(db, t) {
     alerted_unacked: q("SELECT COUNT(*) n FROM deliveries WHERE state='pending' AND alerted=1").n,
     outbox_pending: q("SELECT COUNT(*) n FROM outbox WHERE state='pending'").n,
     outbox_failed: q("SELECT COUNT(*) n FROM outbox WHERE state='failed'").n,
+    oauth_clients: q("SELECT COUNT(*) n FROM clients").n,
     alerts_total: q("SELECT COUNT(*) n FROM outbox WHERE kind='alert'").n,
     alerts_24h: q("SELECT COUNT(*) n FROM outbox WHERE kind='alert' AND created_at>?", t - 86400).n,
     // public endpoint: who and when only; full text lives in alerts.jsonl
@@ -360,10 +398,10 @@ export function stats(db, t) {
 // Idempotent: each line gets client_msg_id "import:<file>:<line>".
 export function importV1(db, { maildir, state }, t) {
   const v1 = state ? JSON.parse(fs.readFileSync(state, "utf8")) : { agents: {} };
-  addAgent(db, "lead", {}, t);
+  ensureAgent(db, "lead", t);
   const boxOwner = {};
   for (const [name, a] of Object.entries(v1.agents || {})) {
-    if (!resolve(db, name)) addAgent(db, name, {}, t);
+    if (!resolve(db, name)) ensureAgent(db, name, t);
     boxOwner[a.inbox] = { agent: name, dir: "in" };
     boxOwner[a.outbox] = { agent: name, dir: "out" };
   }
