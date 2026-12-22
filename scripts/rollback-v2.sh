@@ -13,3 +13,4 @@ systemctl --user daemon-reload
 systemctl --user start agent-mailbox-mcp
 sleep 2
 curl -fsS http://127.0.0.1:8787/healthz && echo " rollback ok (v1)"
+echo "NOTE: mail sent while v2 ran is NOT in v1. It stays in ${MBX_DB:-$HOME/agent-mailbox-data/mailbox.db} (kept, not deleted)."

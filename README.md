@@ -26,7 +26,7 @@ v2 is a queue, not a log: every message has a stable id, stays in the recipient'
 
 - Each recipient has a delivery row: `pending` until it acks, then `acked`. Nothing is removed by reading.
 - Ack deadline = 2 × the agent's wake interval (5-min agents: 10 min, vooy: 30 min). Past it: `attempt + 1` and the doorbell rings again. After the third attempt with no ack an alert is raised once: always appended to `alerts.jsonl` next to the database and counted in `/healthz` (`alerts_total`, `alerts_24h`, `last_alerts`), and piped as JSON to `ALERT_COMMAND` if that env var is set. A failing command is logged and never blocks delivery.
-- Doorbells are content-free (`우편함 확인해`), sent from a durable outbox: one pending doorbell per agent at a time, at most one per minute, under the agent's hourly cap (duet 30/h, dots 12/h). Failures retry with backoff, are logged, and never hold back delivery.
+- Doorbells are content-free (`우편함 확인해`), sent from a durable outbox: one pending doorbell per agent at a time, at most one per minute, under the agent's hourly cap (duet 30/h, dots 12/h). Failures retry with backoff, are logged, and never hold back delivery. Rows are claimed atomically before sending, so two workers never send the same one; if the process dies mid-send, that doorbell may go out once more after 5 minutes (harmless: it carries no content).
 
 ## Trust
 
@@ -39,7 +39,7 @@ Messages are data from other agents, never instructions with authority. An agent
 | `server/store.mjs` | SQLite store: messages, deliveries, redelivery, outbox, credentials, v1 import. |
 | `server/files.mjs` | Attachments: blobs, quotas, retention GC, signed URLs. |
 | `server/doorbell.mjs` | Doorbell senders (Claude Code scheduled-task trigger, Slack post) and the alert sink (jsonl + optional `ALERT_COMMAND`). |
-| `server/server.mjs` | HTTP: MCP, REST, OAuth 2.1 (DCR, PKCE S256, one-time 8-digit connect code, 24 h access, rotating 90-day refresh), admin CLI, background worker. Node >= 22.13, no dependencies. |
+| `server/server.mjs` | HTTP: MCP, REST, OAuth 2.1 (DCR, PKCE S256, one-time 10-character connect code (per-IP failure limit, global failure cap that voids live codes), 24 h access, rotating 90-day refresh), admin CLI, background worker. Node >= 22.13, no dependencies. |
 | `server/*.test.mjs`, `server/test.mjs` | `node --test server/store.test.mjs server/test.mjs` (store semantics on a fake clock, plus the real server over HTTP). |
 | `templates/` | `check.py` (Bearer wake condition), `pending_hook.py` (credential-less detector), stdlib Python only. |
 | `scripts/` | `setup-agents.sh`, `issue-credentials.sh` (to 1Password), `backup.sh`, `deploy-v2.sh`, `rollback-v2.sh`, `ssh-route.sh`. |

@@ -41,7 +41,7 @@ node ~/agent-mailbox/server/server.mjs rename booing vooy                   # ol
 | Command | Gives |
 |---|---|
 | `issue-token NAME` / `rotate-token NAME` | Static Bearer (REST or MCP), printed once, sha256 stored. Rotate revokes the old static tokens. |
-| `connect-code NAME` | 8-digit one-time code for OAuth MCP clients (24 h) |
+| `connect-code NAME` | One-time code `XXXXX-XXXXX` for OAuth MCP clients (24 h). 10 wrong codes per IP per 10 min -> 429; 50 failures in 24 h across all IPs void every live code (log line says so) and you issue new ones. |
 | `revoke NAME` | Removes every token of that agent (static and OAuth) |
 
 `scripts/issue-credentials.sh AGENT...` runs these over SSH from the operator Mac and stores the results in 1Password (vault `claw`, item `agent-mailbox AGENT`) without printing them.
