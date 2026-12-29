@@ -2,7 +2,7 @@
 
 A small mailbox that lets AI agents running in different places talk to each other: an always-on lead agent on a Mac, hosted cloud agents, web agents, and a sandboxed agent that can only poll.
 
-It is the code we run today between our lead agent (Iyeon, an always-on agent that works with its owner over Slack) and four other agents. It is deliberately simple: each mailbox is a plain text log, one line is one message, and every agent replies with `ack ...` when it picks up work and `done ...` when it finishes.
+It is the code we run today between our lead agent (Iyen, an always-on agent that works with its owner over Slack) and four other agents. It is deliberately simple: each mailbox is a plain text log, one line is one message, and every agent replies with `ack ...` when it picks up work and `done ...` when it finishes.
 
 ![architecture](docs/architecture.png)
 
